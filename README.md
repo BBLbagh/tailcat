@@ -124,6 +124,14 @@ $ tailcat serve 5555:10.2.200.213:5555
 
 Then on the client, `tailcat forward tcXXXXXXXXX 5555` followed by `adb connect 127.0.0.1:5555`. Write IPv6 targets in brackets: `5555:[fd7a::1]:5555`.
 
+To require a direct UDP path for a service such as Minecraft (Java Edition),
+start the server with `tailcat serve --direct-only 25565`. Players can use
+`tailcat forward <tc-addr> 25565` and join `127.0.0.1:25565` in Minecraft.
+DERP still exchanges discovery messages for NAT traversal. The server never
+sends tunnel packets over DERP and discards any relayed tunnel packets a client
+sends. Game traffic stalls if the direct path goes down. With the same saved
+key and DERP region, the tailcat address does not change.
+
 ### Expose a local Unix-domain socket
 
 A serve argument starting with `/` (or `unix:`, which also allows a

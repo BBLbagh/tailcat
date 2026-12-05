@@ -8,11 +8,9 @@
 // A [Server] listens for incoming clients via a DERP relay. Clients discover
 // the server through a compact [Addr] (a tailcat address) that encodes the
 // server's WireGuard and path-discovery public keys, optional WireGuard
-// pre-shared key, and DERP region. DERP is used only for the initial
-// bootstrap; once both sides learn each other's endpoints, Tailscale's
-// magicsock layer upgrades to a direct peer-to-peer UDP path whenever possible,
-// just like the normal Tailscale data plane. DERP remains available as a
-// fallback relay if a direct path cannot be established.
+// pre-shared key, and DERP region. Tailscale's magicsock layer uses a direct
+// peer-to-peer UDP path when possible. By default DERP can also relay tunnel
+// packets. With [Server.DirectOnly], DERP only handles peer discovery.
 //
 // Once connected, the two sides exchange arbitrary TCP streams and UDP
 // datagrams over the WireGuard tunnel with no Tailscale account or coordination
@@ -69,6 +67,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/waiter"
+	"tailscale.com/derp/derphttp"
 	"tailscale.com/disco"
 	"tailscale.com/envknob"
 	"tailscale.com/health"
@@ -384,6 +383,10 @@ type locoBackend struct {
 	// peer map lookup. Set before createEngine.
 	onDERPRecv func(regionID tailcfg.DERPRegionID, src key.NodePublic, pkt []byte) bool
 
+	// rendezvous is the discovery-only DERP client used by direct-only servers.
+	rendezvous     *derphttp.Client
+	stopRendezvous func()
+
 	// allowClient is the server's [Server.AllowClient] hook, or nil
 	// to allow all clients. Set before Start.
 	allowClient func(key.NodePublic) bool
@@ -416,8 +419,21 @@ func (b *locoBackend) derpRegionID() tailcfg.DERPRegionID {
 	panic("no derp regions in derp map")
 }
 
+// homeDERP is the region advertised to magicsock for WireGuard relaying.
+func (b *locoBackend) homeDERP() tailcfg.DERPRegionID {
+	if b.rendezvous != nil {
+		return 0
+	}
+	return b.derpRegionID()
+}
+
 func (b *locoBackend) Close() error {
 	b.closeOnce.Do(func() {
+		if b.stopRendezvous != nil {
+			b.stopRendezvous()
+		} else if b.rendezvous != nil {
+			b.rendezvous.Close()
+		}
 		if b.ns != nil {
 			b.ns.Close()
 		}
@@ -482,6 +498,11 @@ type Server struct {
 	// Region, if non-nil, is the DERP region to use as the bootstrap
 	// relay, without fetching any DERP map.
 	Region *tailcfg.DERPRegion
+
+	// DirectOnly requires direct UDP for all WireGuard traffic. DERP is
+	// still used to register peers and exchange endpoint advertisements.
+	// It must be set before Start or Listen.
+	DirectOnly bool
 
 	// RegionID, if non-zero and Region is nil, is the ID of the DERP
 	// map region to use. If zero, the nearest region is picked based
@@ -708,6 +729,9 @@ func (s *Server) startLocked(ctx context.Context) error {
 	sys.Set(health.NewTracker(bus))
 
 	sys.Set(newNetMon(bus, logf))
+	if s.DirectOnly {
+		lb.rendezvous = lb.newRendezvousClient(reg)
+	}
 
 	dialer := &tsdial.Dialer{Logf: logf} // mutated below (before used)
 	sys.Set(dialer)
@@ -725,13 +749,15 @@ func (s *Server) startLocked(ctx context.Context) error {
 		}
 		if _, discoPub, ok := ParseMeowPing(pkt); ok {
 			inst := parseMeowInstance(pkt)
-			mc := lb.sys.MagicSock.Get()
 			go func() {
 				// Only reply once the client is fully added as a peer:
 				// "meowed" is the ack that tells the client it can
 				// start dialing. Disallowed clients get no reply.
 				if lb.onMeow(src, discoPub, inst) {
-					mc.SendDERPPacketTo(src, regionID, EncodeMeowed())
+					if lb.rendezvous != nil {
+						lb.sys.MagicSock.Get().ReSTUN("tailcat rendezvous")
+					}
+					lb.sendDiscoveryPacket(src, regionID, EncodeMeowed())
 				}
 			}()
 			return true
@@ -1657,18 +1683,18 @@ func (b *locoBackend) onEngineStatus(st *wgengine.Status, err error) {
 	}
 	b.mu.Unlock()
 	if changed && len(eps) > 0 {
-		go b.advertiseEndpoints()
+		go b.advertiseEndpoints(key.NodePublic{})
 	}
 }
 
-// advertiseEndpoints sends our current UDP endpoints to every known
-// peer in a disco CallMeMaybe message over DERP, the same message the
-// control plane flow uses in regular Tailscale. The peer's magicsock
+// advertiseEndpoints sends our current UDP endpoints to the given peer, or
+// every known peer if onlyPeer is zero, in a disco CallMeMaybe message over DERP.
+// Regular Tailscale uses the same message. The peer's magicsock
 // reacts by disco-pinging those endpoints, which both teaches it a
 // direct path to us and teaches us its address from the pings we
 // receive back. It's called whenever our endpoints change and when a
 // peer first completes the meow handshake, and is idempotent.
-func (b *locoBackend) advertiseEndpoints() {
+func (b *locoBackend) advertiseEndpoints(onlyPeer key.NodePublic) {
 	if runtime.GOOS == "js" {
 		// In browsers this does nothing: js/wasm has no UDP, so
 		// peers disco-pinging whatever endpoints magicsock reports
@@ -1689,9 +1715,11 @@ func (b *locoBackend) advertiseEndpoints() {
 	}
 	payload := (&disco.CallMeMaybe{MyNumber: eps}).AppendMarshal(nil)
 	discoPriv := discoPrivateForNode(b.priv)
-	mc := b.sys.MagicSock.Get()
 	regionID := b.derpRegionID()
 	for _, p := range peers {
+		if !onlyPeer.IsZero() && p.Key() != onlyPeer {
+			continue
+		}
 		// Frame and seal the message the same way magicsock's
 		// sendDiscoMessage does, so the peer's stock magicsock
 		// processes it natively.
@@ -1699,7 +1727,7 @@ func (b *locoBackend) advertiseEndpoints() {
 		pkt = append(pkt, disco.Magic...)
 		pkt = b.discoPublic().AppendTo(pkt)
 		pkt = append(pkt, discoPriv.Shared(p.DiscoKey()).Seal(payload)...)
-		if _, err := mc.SendDERPPacketTo(p.Key(), regionID, pkt); err != nil {
+		if err := b.sendDiscoveryPacket(p.Key(), regionID, pkt); err != nil {
 			b.logf("advertiseEndpoints to %v: %v", p.Key().ShortString(), err)
 		}
 	}
@@ -1736,9 +1764,16 @@ func (lb *locoBackend) Start() error {
 	// 20-26s later, long after clients give up.
 	mc.SetNetworkUp(true)
 	mc.SetPrivateKey(lb.priv)
-	mc.SetDERPMap(lb.dm)
+	if lb.rendezvous != nil {
+		// Keep STUN on the WireGuard socket, but give magicsock no relay
+		// nodes or home DERP. The separate connection handles rendezvous.
+		mc.SetHomeless(true)
+		mc.SetDERPMap(stunOnlyMap(lb.dm))
+	} else {
+		mc.SetDERPMap(lb.dm)
+	}
 
-	derpRegion := lb.derpRegionID()
+	derpRegion := lb.homeDERP()
 
 	nm := &netmap.NetworkMap{
 		NodeKey: lb.pub,
@@ -1816,6 +1851,9 @@ func (lb *locoBackend) Start() error {
 		return fmt.Errorf("e.Reconfig: %w", err)
 	}
 	lb.sys.NetMon.Get().Start()
+	if lb.rendezvous != nil {
+		lb.startRendezvous()
+	}
 
 	return nil
 }
@@ -1834,11 +1872,16 @@ func (b *locoBackend) onMeow(src key.NodePublic, discoPub key.DiscoPublic, inst 
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if _, ok := b.clients[src]; ok {
-		if b.clientInstance[src] != inst {
+		restarted := b.clientInstance[src] != inst
+		if restarted {
 			b.logf("client %v restarted; resetting its path", src.ShortString())
 			b.clientInstance[src] = inst
 			b.resetClientPathLocked(src)
-			go b.advertiseEndpoints()
+		}
+		if restarted || b.rendezvous != nil {
+			// A direct-only connection depends on endpoint discovery, so
+			// resend our endpoints on every registration retry.
+			go b.advertiseEndpoints(src)
 		}
 		return true
 	}
@@ -1879,7 +1922,7 @@ func (b *locoBackend) onMeow(src key.NodePublic, discoPub key.DiscoPublic, inst 
 		DiscoKey:   discoPub,
 		Addresses:  []netip.Prefix{pfxOf(tcAddrForKey(src))},
 		AllowedIPs: []netip.Prefix{pfxOf(tcAddrForKey(src))},
-		HomeDERP:   b.derpRegionID(),
+		HomeDERP:   b.homeDERP(),
 	})
 	mak.Set(&b.clientInstance, src, inst)
 	b.setNetworkMapLocked()
@@ -1890,7 +1933,7 @@ func (b *locoBackend) onMeow(src key.NodePublic, discoPub key.DiscoPublic, inst 
 
 	// Tell the new client our UDP endpoints so both sides can attempt
 	// a direct path. Async because advertiseEndpoints takes b.mu.
-	go b.advertiseEndpoints()
+	go b.advertiseEndpoints(src)
 	return true
 }
 
@@ -1898,7 +1941,7 @@ func (b *locoBackend) onMeow(src key.NodePublic, discoPub key.DiscoPublic, inst 
 // b.clients and pushes it to magicsock and netstack. b.mu must be
 // held.
 func (b *locoBackend) setNetworkMapLocked() {
-	derpRegion := b.derpRegionID()
+	derpRegion := b.homeDERP()
 	nm := &netmap.NetworkMap{
 		NodeKey: b.pub,
 		SelfNode: (&tailcfg.Node{
@@ -2065,6 +2108,9 @@ func createEngine(logf logger.Logf, lb *locoBackend) (err error) {
 	if lb.isServer {
 		conf.DERPAppName = "tailcat-server"
 	}
+	if lb.rendezvous != nil {
+		conf.OnDERPRecv = func(tailcfg.DERPRegionID, key.NodePublic, []byte) bool { return true }
+	}
 	// Both sides deterministically derive a separate disco key from their
 	// node private key. The public disco key, unlike the node key, is safe to
 	// expose in direct-path disco frames. Knowing our own disco private key
@@ -2195,7 +2241,7 @@ func (c *Client) initLocked() error {
 		close(meowWait)
 		// The server just learned who we are; tell it our UDP
 		// endpoints so both sides can attempt a direct path.
-		lb.advertiseEndpoints()
+		lb.advertiseEndpoints(key.NodePublic{})
 	})
 	lb.onDERPRecv = func(regionID tailcfg.DERPRegionID, src key.NodePublic, pkt []byte) bool {
 		if !IsMeowPacket(pkt) {

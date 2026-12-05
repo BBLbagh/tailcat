@@ -61,6 +61,7 @@ var (
 	flagSSHAuthorizedKeys *string
 	flagPSK               *bool
 	flagHybrid            *bool
+	flagDirectOnly        *bool
 	flagLog               *bool
 	flagVerbose           *bool
 	flagFullAddress       *bool
@@ -112,6 +113,7 @@ func newRootCommand() *ff.Command {
 	flagSSHAuthorizedKeys = serveFS.StringLong("ssh-authorized-keys", "", "comma-separated SSH public key sources for the 'ssh' service: authorized_keys file paths, literal OpenSSH public key lines, or names like 'alice@github' (fetched from https://github.com/alice.keys). All sources are loaded and validated at startup.")
 	flagPSK = serveFS.BoolLongDefault("psk", true, "include a WireGuard pre-shared key in the tailcat address (recommended). Set false only for shorter addresses and compatibility with tailcat clients v0.5.0 and earlier; this weakens security.")
 	flagHybrid = serveFS.BoolLong("hybrid", "EXPERIMENTAL: use the hybrid post-quantum (ML-KEM-768) WireGuard handshake, which doesn't depend on the tailcat address staying secret for its post-quantum protection. The address is shorter, with a 128-bit pre-shared key, but only works with clients that support the hybrid handshake; older clients reject it.")
+	flagDirectOnly = serveFS.BoolLong("direct-only", "require direct UDP for the tunnel; use DERP only for peer discovery")
 	flagLog = serveFS.BoolLong("log", "log an access record to stderr for each client that connects or is refused and each TCP connection or UDP flow it opens: the client's public key, the port or service reached, and whether it arrived directly or over a relay. Unlike --verbose, which turns on the library's debug logging, this logs only these events, tagged [peer] and [conn].")
 
 	recvFS := ff.NewFlagSet("recv").SetParent(serveFS)
@@ -1442,7 +1444,15 @@ func server(logf logger.Logf, serveSpec string, execArgs []string) {
 	ci.Hybrid = *flagHybrid
 	connStr := ci.Addr()
 
-	s := &tailcat.Server{Key: priv, PresharedKey: psk, DisablePresharedKey: !usePSK, Hybrid: *flagHybrid, Logf: logf, Region: reg}
+	s := &tailcat.Server{
+		Key:                 priv,
+		PresharedKey:        psk,
+		DisablePresharedKey: !usePSK,
+		Hybrid:              *flagHybrid,
+		DirectOnly:          *flagDirectOnly,
+		Logf:                logf,
+		Region:              reg,
+	}
 	sshServices := services.Contains("ssh") || services.Contains("no-auth-ssh") || services.Contains("files")
 	if sshServices && !tailcat.SupportsSSHServer() {
 		log.Fatalf("Tailscale SSH server not supported on %v", runtime.GOOS)
@@ -1715,6 +1725,9 @@ func server(logf logger.Logf, serveSpec string, execArgs []string) {
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
+	}
+	if s.DirectOnly {
+		fmt.Fprintln(os.Stderr, "# Direct UDP required; DERP is discovery-only")
 	}
 	if *flagKey == "new" {
 		fmt.Fprintf(os.Stderr, "# 🐈 Server listening with new address: %v\n", connStr)

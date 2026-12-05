@@ -479,6 +479,35 @@ func TestServePortMapping(t *testing.T) {
 	}
 }
 
+func TestServeDirectOnly(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t)
+	// Require endpoints learned via STUN even though both peers are local.
+	e.env = append(e.env, "TS_DEBUG_OMIT_LOCAL_ADDRS=1")
+	port := strconv.Itoa(int(startEchoListener(t)))
+	_, addr, serverStderr := e.startServer("serve", "--direct-only", "--log", port)
+	args := []string{"--verbose", "--key=new", "--derpmap-url=" + e.derpMapURL, addr, port}
+	const payload = "echo over direct UDP"
+	got, err := runClient(t, e.cmd(args...), serverStderr, payload)
+	if err != nil || got != payload {
+		t.Fatalf("direct client got %q, %v; want %q and no error", got, err, payload)
+	}
+	waitForLog(t, serverStderr, "via=direct:")
+
+	// Registration must still succeed over DERP. The following WireGuard
+	// handshake and TCP dial cannot use that same path.
+	client := e.cmd(args...)
+	client.Env = append(append([]string(nil), client.Env...), "TS_DEBUG_ALWAYS_USE_DERP=1")
+	client.Stdin = strings.NewReader(payload)
+	out, err := client.CombinedOutput()
+	if err == nil || !bytes.Contains(out, []byte("got ping:")) || !bytes.Contains(out, []byte("Dial: context deadline exceeded")) {
+		t.Fatalf("DERP-only client: want successful rendezvous and a dial timeout; got %v\n%s\nserver stderr:\n%s", err, out, serverStderr.String())
+	}
+	if bytes.Contains(out, []byte(payload)) || strings.Count(serverStderr.String(), "[conn] open") != 1 {
+		t.Fatalf("DERP-only client reached the echo server:\n%s\nserver stderr:\n%s", out, serverStderr.String())
+	}
+}
+
 // startUnixEchoListener starts a Unix-domain socket server in dir,
 // closed with the test, that writes name and a colon and then echoes
 // what it reads. It returns the socket's path.
